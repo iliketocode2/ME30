@@ -22,7 +22,7 @@ ZERO_TRACK_RATE = 0.1
 
 SAVED_CAL = (0.0, 0.0)
 
-sensor = analogio.AnalogIn(board.A0)
+sensor = analogio.AnalogIn(board.A1)
 volts_per_count = sensor.reference_voltage / 65535
 
 tare_volts = 0.0

@@ -45,7 +45,7 @@ GND_PIN = 34
 bcms = [b for _, b in SIGNALS]
 assert len(set(bcms)) == 6, "duplicate GPIO"
 assert not set(bcms) & {0, 1, 2, 3, 14, 15}, "uses ID-EEPROM / I2C / UART pin"
-assert {rs.DRIVE_ENA, rs.LIFT_ENB} <= {12, 13, 18, 19}, "EN pins should be HW-PWM capable"
+assert rs.DRIVE_ENA in {12, 13, 18, 19}, "drive EN should be HW-PWM capable"
 assert HEADER[GND_PIN] == "GND"
 PHYS = {name: BCM_TO_PHYS[b] for name, b in SIGNALS}
 

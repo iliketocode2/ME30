@@ -43,9 +43,9 @@ DRIVE_ENA = 12   # physical pin 32, hardware-PWM capable
 DRIVE_IN1 = 23   # physical pin 16
 DRIVE_IN2 = 24   # physical pin 18
 # M2 - lift motor (L298N channel B: ENB, IN3, IN4 -> OUT3, OUT4)
-LIFT_ENB = 13    # physical pin 33, hardware-PWM capable
+LIFT_ENB = 25    # physical pin 22
 LIFT_IN3 = 16    # physical pin 36
-LIFT_IN4 = 26    # physical pin 37
+LIFT_IN4 = 20    # physical pin 38
 
 DRIVE_INVERT = False   # set True if "Forward" drives the robot backwards
 LIFT_INVERT = False    # set True if "Up" lowers the payload
@@ -60,6 +60,11 @@ HEARTBEAT_MS = 150     # how often the page repeats a held command
 # KB2040 load cell board, plugged into a Pi USB port (CircuitPython USB serial)
 LOADCELL_PORTS = ["/dev/serial/by-id/*KB2040*", "/dev/serial/by-id/*Adafruit*", "/dev/ttyACM*"]
 LOAD_HISTORY_S = 30    # seconds of readings kept for the graph
+WEIGHT_CLASSES = [
+    {"label": "LIGHT", "reference_g": 200.0},
+    {"label": "MEDIUM", "reference_g": 600.0},
+    {"label": "HEAVY", "reference_g": 1000.0},
+]
 
 
 # --------------------------------------------------------------------------
@@ -444,6 +449,131 @@ class TrialLog:
         except OSError:
             return (",".join(TRIAL_FIELDS) + "\n").encode()
 
+    def fit_report(self):
+        import csv
+        import math
+        import statistics
+
+        with self.lock:
+            try:
+                with open(self.path, newline="") as f:
+                    saved = list(csv.DictReader(f))
+            except OSError:
+                saved = []
+
+        points = []
+        ignored = 0
+        for row in saved:
+            try:
+                if row["units"] != "mV" or float(row["drive_max_pct"]) or float(row["lift_max_pct"]):
+                    ignored += 1
+                    continue
+                points.append((float(row["mean_filt"]) / 1000.0, float(row["ref_g"])))
+            except (KeyError, TypeError, ValueError):
+                ignored += 1
+
+        levels = sorted(set(y for _, y in points))
+        class_refs = [item["reference_g"] for item in WEIGHT_CLASSES]
+        classification = {
+            "classes": WEIGHT_CLASSES,
+            "thresholds_g": [(a + b) / 2 for a, b in zip(class_refs, class_refs[1:])],
+            "missing_g": [g for g in class_refs if g not in levels],
+        }
+        classification["ready"] = not classification["missing_g"]
+        if len(points) < 3 or len(levels) < 3:
+            return {
+                "ok": False,
+                "error": "Record at least 3 different reference weights with the motors stopped.",
+                "n": len(points),
+                "levels": levels,
+                "ignored": ignored,
+                "classification": classification,
+            }
+
+        def fit(data):
+            s2 = sum(x * x for x, _ in data)
+            s3 = sum(x ** 3 for x, _ in data)
+            s4 = sum(x ** 4 for x, _ in data)
+            t1 = sum(x * y for x, y in data)
+            t2 = sum(x * x * y for x, y in data)
+            det = s2 * s4 - s3 * s3
+            scale = max(abs(s2 * s4), abs(s3 * s3), 1e-30)
+            if abs(det) <= 1e-12 * scale:
+                return None
+            return ((t1 * s4 - t2 * s3) / det,
+                    (s2 * t2 - s3 * t1) / det)
+
+        coefficients = fit(points)
+        if coefficients is None:
+            return {
+                "ok": False,
+                "error": "The load-cell readings do not vary enough to fit a stable quadratic.",
+                "n": len(points),
+                "levels": levels,
+                "ignored": ignored,
+                "classification": classification,
+            }
+
+        a, b = coefficients
+
+        def predict(x):
+            return a * x + b * x * x
+
+        fitted = [(y, predict(x)) for x, y in points]
+        residuals = [pred - actual for actual, pred in fitted]
+        mse = statistics.fmean(e * e for e in residuals)
+        mean_y = statistics.fmean(y for _, y in points)
+        sst = sum((y - mean_y) ** 2 for _, y in points)
+        r2 = 1.0 - sum(e * e for e in residuals) / sst if sst else None
+
+        cv_errors = []
+        for i, (x, y) in enumerate(points):
+            fold = fit(points[:i] + points[i + 1:])
+            if fold is None:
+                cv_errors = []
+                break
+            fa, fb = fold
+            cv_errors.append(fa * x + fb * x * x - y)
+
+        groups = []
+        for level in levels:
+            predictions = [pred for actual, pred in fitted if actual == level]
+            errors = [pred - level for pred in predictions]
+            groups.append({
+                "reference_g": level,
+                "n": len(predictions),
+                "predicted_mean_g": statistics.fmean(predictions),
+                "bias_g": statistics.fmean(errors),
+                "error_sd_g": statistics.pstdev(errors),
+            })
+
+        return {
+            "ok": True,
+            "model": "weight_g = a * volts + b * volts^2",
+            "n": len(points),
+            "levels": levels,
+            "ignored": ignored,
+            "classification": classification,
+            "coefficients": {"a": a, "b": b},
+            "saved_cal": f"SAVED_CAL = ({a:.4f}, {b:.4f})",
+            "metrics": {
+                "loss_mse_g2": mse,
+                "rmse_g": math.sqrt(mse),
+                "mae_g": statistics.fmean(abs(e) for e in residuals),
+                "max_error_g": max(abs(e) for e in residuals),
+                "r2": r2,
+                "loocv_rmse_g": (
+                    math.sqrt(statistics.fmean(e * e for e in cv_errors))
+                    if cv_errors else None
+                ),
+            },
+            "groups": groups,
+            "points": [
+                {"reference_g": actual, "predicted_g": pred, "error_g": pred - actual}
+                for actual, pred in fitted
+            ],
+        }
+
 
 # --------------------------------------------------------------------------
 # Web page
@@ -496,6 +626,7 @@ PAGE = r"""<!DOCTYPE html>
   .tools a { color: #4fa3ff; }
   #trialBtn { background: #2f6f9e; }
   #trialBtn:disabled { background: #555; cursor: wait; }
+  #weightPrediction { font-weight: 700; color: #8fd3ff; font-variant-numeric: tabular-nums; }
   .tools button { height: 34px; padding: 0 12px; border-radius: 8px; background: #3a4a5e; font-weight: 600; font-size: .9rem; }
   .tools input { width: 84px; height: 34px; border-radius: 8px; border: 1px solid #3a4a5e; background: #15181d;
                  color: #fff; padding: 0 8px; font: inherit; font-size: .9rem; }
@@ -582,6 +713,11 @@ PAGE = r"""<!DOCTYPE html>
       <button id="trialBtn">Record 3 s</button>
       <span class="muted">n=<b id="trialCount">0</b></span>
       <a href="/trials.csv" class="muted">CSV</a>
+      <a href="/fit" class="muted">Fit report</a>
+    </div>
+    <div class="tools">
+      <span class="muted">Live prediction</span>
+      <span id="weightPrediction">MODEL NOT READY</span>
     </div>
     <div id="loadLog"></div>
   </div>
@@ -694,6 +830,7 @@ document.addEventListener("visibilitychange", () => { if (document.hidden) stopA
 // ---- load cell ----
 const LOAD_WINDOW_S = __LOAD_WINDOW_S__;
 const load = { samples: [], since: 0, msince: 0, units: null, lastFetch: 0 };
+const weighing = { fit: null, trialCount: null, loading: false, message: "" };
 
 function loadCmd(c) {
   fetch(`/api/load/cmd?c=${encodeURIComponent(c)}`, { method: "POST", cache: "no-store" })
@@ -720,6 +857,58 @@ $("trialBtn").addEventListener("click", () => {
     .finally(() => { b.disabled = false; b.textContent = "Record 3 s"; });
 });
 
+function updateWeightPrediction(last) {
+  if (!last) {
+    $("weightPrediction").textContent = "NO LOAD CELL";
+    return;
+  }
+  if (!weighing.fit) return;
+  const fit = weighing.fit;
+  const value = last[2];
+  const grams = load.units === "g"
+    ? value
+    : fit.coefficients.a * (value / 1000) + fit.coefficients.b * Math.pow(value / 1000, 2);
+  const [lightMedium, mediumHeavy] = fit.classification.thresholds_g;
+  const label = grams < lightMedium ? "LIGHT" : (grams < mediumHeavy ? "MEDIUM" : "HEAVY");
+  const unreliable = fit.metrics.loocv_rmse_g === null || fit.metrics.loocv_rmse_g >= 200;
+  $("weightPrediction").textContent = `${label} · ${grams.toFixed(0)} g${unreliable ? " · LOW CONFIDENCE" : ""}`;
+}
+
+function refreshWeightModel(trialCount) {
+  if (weighing.loading || trialCount === weighing.trialCount) return;
+  weighing.loading = true;
+  weighing.trialCount = trialCount;
+  $("weightPrediction").textContent = "FITTING MODEL...";
+  fetch("/api/fit", { cache: "no-store" })
+    .then(r => r.json())
+    .then(fit => {
+      if (!fit.ok) throw new Error(fit.error);
+      if (!fit.classification.ready)
+        throw new Error(`need ${fit.classification.missing_g.join(", ")} g trials`);
+      weighing.fit = fit;
+      const message = `live prediction ready: validation RMSE ${fit.metrics.loocv_rmse_g?.toFixed(1) ?? "--"} g`;
+      if (message !== weighing.message) logLine(message);
+      weighing.message = message;
+      $("weightPrediction").textContent = "WAITING FOR SAMPLE";
+    })
+    .catch(error => {
+      weighing.fit = null;
+      const message = "prediction model: " + error.message;
+      if (message !== weighing.message) logLine("! " + message);
+      weighing.message = message;
+      $("weightPrediction").textContent = "MODEL NOT READY";
+    })
+    .finally(() => { weighing.loading = false; });
+}
+
+function resetWeightModel() {
+  if (weighing.loading) {
+    return;
+  }
+  weighing.fit = null;
+  weighing.trialCount = null;
+}
+
 function logLine(text) {
   const log = $("loadLog");
   const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
@@ -735,7 +924,9 @@ function pollLoad() {
     .then(d => {
       const now = performance.now() / 1000;
       // the Pi restarted: its counters went back, so start over
-      if (d.seq < load.since || d.msg_seq < load.msince) { load.samples = []; load.since = 0; load.msince = 0; return; }
+      if (d.seq < load.since || d.msg_seq < load.msince) {
+        load.samples = []; load.since = 0; load.msince = 0; resetWeightModel(); return;
+      }
       for (const [seq, ago, raw, filt] of d.samples) load.samples.push([now + ago, raw, filt]);
       if (d.samples.length) load.since = d.samples[d.samples.length - 1][0];
       for (const [mseq, text] of d.messages) logLine(text);
@@ -749,6 +940,8 @@ function pollLoad() {
       $("loadNow").textContent = last ? last[2].toFixed(1) : "--";
       $("loadUnits").textContent = d.units === "mV" ? "mV (not calibrated)" : (d.units || "");
       $("loadStable").textContent = d.stable === null ? "--" : d.stable.toFixed(1) + " g";
+      refreshWeightModel(d.trials);
+      updateWeightPrediction(last);
     })
     .catch(() => {})
     .finally(() => setTimeout(pollLoad, 250));
@@ -815,6 +1008,152 @@ PAGE_BYTES = (
     .encode("utf-8")
 )
 
+FIT_PAGE_BYTES = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quadratic Fit Report</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #15181d; color: #e8e8e8; font-family: system-ui, sans-serif; }
+  main { max-width: 1100px; margin: auto; padding: 18px; }
+  header { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; margin-bottom: 16px; }
+  h1 { margin: 0; font-size: 1.5rem; } h2 { margin: 0 0 10px; font-size: 1rem; color: #aab4c0; }
+  a { color: #4fa3ff; } .muted { color: #8a94a0; }
+  .status, .card { background: #20252c; border-radius: 10px; padding: 14px; }
+  .status { margin-bottom: 14px; }
+  .grid { display: grid; grid-template-columns: repeat(6, minmax(120px, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .metric { background: #20252c; border-radius: 10px; padding: 12px; }
+  .metric b { display: block; font-size: 1.25rem; font-variant-numeric: tabular-nums; }
+  .metric span { color: #8a94a0; font-size: .78rem; }
+  .split { display: grid; grid-template-columns: 1.35fr 1fr; gap: 14px; }
+  canvas { width: 100%; height: 360px; background: #181c22; border-radius: 8px; }
+  code { display: block; padding: 10px; background: #15181d; border-radius: 7px; color: #8fd3ff;
+         overflow-wrap: anywhere; user-select: text; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { padding: 8px; text-align: right; border-bottom: 1px solid #343b45; }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: #8a94a0; font-size: .78rem; }
+  button { border: 0; border-radius: 7px; padding: 8px 12px; background: #2f6f9e; color: #fff; cursor: pointer; }
+  .bad { color: #ff7777; } .good { color: #5ad47a; }
+  @media (max-width: 850px) {
+    .grid { grid-template-columns: repeat(2, 1fr); }
+    .split { grid-template-columns: 1fr; }
+    canvas { height: 300px; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Quadratic Regression Fit</h1>
+    <a href="/">Robot controls</a>
+    <a href="/trials.csv">Download CSV</a>
+    <button id="reload">Recalculate</button>
+  </header>
+  <div id="status" class="status">Loading trials...</div>
+  <div id="report" hidden>
+    <div class="grid">
+      <div class="metric"><b id="mse">--</b><span>MSE loss (g²)</span></div>
+      <div class="metric"><b id="rmse">--</b><span>RMSE (g)</span></div>
+      <div class="metric"><b id="mae">--</b><span>MAE (g)</span></div>
+      <div class="metric"><b id="maxerr">--</b><span>Maximum error (g)</span></div>
+      <div class="metric"><b id="r2">--</b><span>R²</span></div>
+      <div class="metric"><b id="cv">--</b><span>Leave-one-out RMSE (g)</span></div>
+    </div>
+    <div class="split">
+      <div class="card">
+        <h2>Predicted weight vs reference weight</h2>
+        <canvas id="plot"></canvas>
+        <p class="muted">X-axis: reference weight (g) · Y-axis: predicted weight (g) · dashed line: perfect fit</p>
+      </div>
+      <div class="card">
+        <h2>Model</h2>
+        <p id="summary"></p>
+        <code id="formula"></code>
+        <p class="muted">The fit is constrained through zero after tare. Paste this coefficient line into the KB2040 code only after validation on held-out trials.</p>
+        <code id="savedCal"></code>
+      </div>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <h2>Performance by reference weight</h2>
+      <table>
+        <thead><tr><th>Reference</th><th>Trials</th><th>Mean prediction</th><th>Bias</th><th>Error SD</th></tr></thead>
+        <tbody id="groups"></tbody>
+      </table>
+    </div>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const number = (v, digits=2) => v === null || !Number.isFinite(v) ? "--" : Number(v).toFixed(digits);
+
+function render(data) {
+  if (!data.ok) {
+    $("status").className = "status bad";
+    $("status").textContent = `${data.error} Current usable trials: ${data.n || 0}; reference levels: ${(data.levels || []).join(", ") || "none"}.`;
+    $("report").hidden = true;
+    return;
+  }
+  $("status").className = "status good";
+  $("status").textContent = `Fit complete: ${data.n} motor-off mV trials across ${data.levels.length} reference weights` +
+    (data.ignored ? ` (${data.ignored} incompatible or moving trials ignored).` : ".");
+  $("report").hidden = false;
+  const m = data.metrics;
+  $("mse").textContent = number(m.loss_mse_g2, 1);
+  $("rmse").textContent = number(m.rmse_g, 1);
+  $("mae").textContent = number(m.mae_g, 1);
+  $("maxerr").textContent = number(m.max_error_g, 1);
+  $("r2").textContent = number(m.r2, 4);
+  $("cv").textContent = number(m.loocv_rmse_g, 1);
+  $("summary").textContent = `${data.n} trials; weights: ${data.levels.map(v => number(v, 0) + " g").join(", ")}.`;
+  $("formula").textContent = `weight_g = ${data.coefficients.a.toFixed(4)} × volts + ${data.coefficients.b.toFixed(4)} × volts²`;
+  $("savedCal").textContent = data.saved_cal;
+  $("groups").innerHTML = data.groups.map(g => `<tr><td>${number(g.reference_g, 0)} g</td><td>${g.n}</td>` +
+    `<td>${number(g.predicted_mean_g, 1)} g</td><td>${number(g.bias_g, 1)} g</td><td>${number(g.error_sd_g, 1)} g</td></tr>`).join("");
+  draw(data.points);
+}
+
+function draw(points) {
+  const canvas = $("plot"), dpr = devicePixelRatio || 1;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+  const ctx = canvas.getContext("2d"); ctx.scale(dpr, dpr);
+  const L=58, R=18, T=18, B=45, pw=w-L-R, ph=h-T-B;
+  const values = points.flatMap(p => [p.reference_g, p.predicted_g]);
+  let lo = Math.min(0, ...values), hi = Math.max(...values);
+  const pad = Math.max((hi-lo)*0.08, 1); lo -= pad; hi += pad;
+  const X = v => L + (v-lo)/(hi-lo)*pw, Y = v => T + (hi-v)/(hi-lo)*ph;
+  ctx.font = "11px system-ui"; ctx.lineWidth = 1; ctx.strokeStyle = "#343b45"; ctx.fillStyle = "#8a94a0";
+  for (let i=0; i<=5; i++) {
+    const v=lo+(hi-lo)*i/5;
+    ctx.beginPath(); ctx.moveTo(X(v),T); ctx.lineTo(X(v),T+ph); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(L,Y(v)); ctx.lineTo(L+pw,Y(v)); ctx.stroke();
+    ctx.textAlign="center"; ctx.fillText(v.toFixed(0),X(v),T+ph+18);
+    ctx.textAlign="right"; ctx.fillText(v.toFixed(0),L-7,Y(v)+4);
+  }
+  ctx.setLineDash([6,5]); ctx.strokeStyle="#8a94a0"; ctx.beginPath();
+  ctx.moveTo(X(lo),Y(lo)); ctx.lineTo(X(hi),Y(hi)); ctx.stroke(); ctx.setLineDash([]);
+  ctx.fillStyle="#4fa3ff";
+  for (const p of points) { ctx.beginPath(); ctx.arc(X(p.reference_g),Y(p.predicted_g),4,0,Math.PI*2); ctx.fill(); }
+  ctx.fillStyle="#aab4c0"; ctx.textAlign="center"; ctx.fillText("Reference weight (g)",L+pw/2,h-7);
+  ctx.save(); ctx.translate(14,T+ph/2); ctx.rotate(-Math.PI/2); ctx.fillText("Predicted weight (g)",0,0); ctx.restore();
+}
+
+function load() {
+  $("status").className = "status"; $("status").textContent = "Calculating fit...";
+  fetch("/api/fit", {cache:"no-store"}).then(r => r.json()).then(render)
+    .catch(e => { $("status").className="status bad"; $("status").textContent="Could not calculate fit: "+e; });
+}
+$("reload").addEventListener("click", load);
+addEventListener("resize", () => load());
+load();
+</script>
+</body>
+</html>
+""".encode("utf-8")
+
 
 # --------------------------------------------------------------------------
 # HTTP server
@@ -839,8 +1178,12 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path in ("/", "/index.html"):
             self._send(200, PAGE_BYTES, "text/html; charset=utf-8")
+        elif path in ("/fit", "/fit.html"):
+            self._send(200, FIT_PAGE_BYTES, "text/html; charset=utf-8")
         elif path == "/api/status":
             self._json(self.robot.status())
+        elif path == "/api/fit":
+            self._json(self.trials.fit_report())
         elif path == "/api/load":
             q = parse_qs(urlparse(self.path).query)
             try:

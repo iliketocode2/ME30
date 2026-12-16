@@ -25,8 +25,8 @@ See [circuit/circuit_diagram.png](circuit/circuit_diagram.png). Wire with the mo
 | IN1 | 16 | GPIO23 | drive direction |
 | IN2 | 18 | GPIO24 | drive direction |
 | IN3 | 36 | GPIO16 | lift direction |
-| IN4 | 37 | GPIO26 | lift direction |
-| ENB | 33 | GPIO13 | lift speed (PWM) |
+| IN4 | 38 | GPIO20 | lift direction |
+| ENB | 22 | GPIO25 | lift speed (PWM) |
 | GND (screw terminal) | 34 (GND) | — | **common ground, required** |
 
 - **OUT1 / OUT2 → M1 drive motor**, **OUT3 / OUT4 → M2 lift motor** (Stage 2).
@@ -92,7 +92,7 @@ To try it on a laptop without a Pi: `pip install gpiozero`, then `python robot_s
 
 ## Load cell graph
 
-1. Copy [kb2040/code.py](kb2040/code.py) onto the KB2040's `CIRCUITPY` drive.
+1. Connect the amplifier output to KB2040 `A1`, then copy [kb2040/code.py](kb2040/code.py) onto the KB2040's `CIRCUITPY` drive.
 2. Plug the KB2040 into a Pi USB port. Within about a second the page's **LOAD CELL** panel says *connected*. It finds the board automatically and reconnects if you unplug it.
 3. **Tare** with the hook unloaded. Then hang a known weight, type its grams, and press **Calibrate**. The units switch from mV to g.
 4. The graph shows the last 30 s: grey = raw, blue = filtered. "stable" is the KB2040's settled reading. The log shows every `#` message from the board.
@@ -116,6 +116,17 @@ The page's **Trial** row records 3 s of readings per trial and appends a row to 
    - It also lists each trial's error and checks the weight categories (thresholds 550 g / 850 g).
    - It reports noise per condition, and flags typos or unsettled trials as outliers.
    - It saves a plot as `trials_report.png`.
+
+The robot page also provides a **Fit report** link at `/fit`. It fits the
+firmware-compatible quadratic model `weight = a·volts + b·volts²` and displays
+MSE, RMSE, MAE, maximum error, R², leave-one-out validation RMSE, coefficients,
+and per-weight bias.
+
+After motor-off trials exist for 200 g, 600 g, and 1000 g, the main page
+automatically classifies each new filtered load-cell sample every 250 ms as
+**LIGHT**, **MEDIUM**, or **HEAVY**. The boundaries are 400 g and 800 g.
+Predictions based on a leave-one-out RMSE of 200 g or more are marked
+**LOW CONFIDENCE**.
 
 To start a fresh data set, rename or delete `~/robot/trials.csv` on the Pi.
 
