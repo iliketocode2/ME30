@@ -442,6 +442,21 @@ class TrialLog:
         finally:
             self.lock.release()
 
+    def clear(self):
+        """Start the trial log over.  The old file is kept as trials_previous.csv
+        (replacing any earlier one) so one mistaken clear can be undone."""
+        if not self.lock.acquire(blocking=False):
+            return None, "a trial is recording - try again when it finishes"
+        try:
+            n = self.count
+            if os.path.exists(self.path):
+                os.replace(self.path, os.path.join(os.path.dirname(self.path), "trials_previous.csv"))
+            self.count = 0
+            self.loadcell._add_message(f"trial data cleared ({n} trials; old copy kept as trials_previous.csv)")
+            return n, None
+        finally:
+            self.lock.release()
+
     def csv_bytes(self):
         try:
             with open(self.path, "rb") as f:
@@ -462,6 +477,7 @@ class TrialLog:
                 saved = []
 
         points = []
+        meta = []         # trial number + time for each point, same order as points
         ignored = 0
         for row in saved:
             try:
@@ -469,6 +485,7 @@ class TrialLog:
                     ignored += 1
                     continue
                 points.append((float(row["mean_filt"]) / 1000.0, float(row["ref_g"])))
+                meta.append((int(row["trial"]), row.get("time", "")))
             except (KeyError, TypeError, ValueError):
                 ignored += 1
 
@@ -514,10 +531,33 @@ class TrialLog:
                 "classification": classification,
             }
 
-        a, b = coefficients
+        def zero_cutoff(data):
+            """0 g cutoff: halfway between the 0 g readings and the next-lightest
+            weight's readings.  Anything on the 0 g side of it is shown as 0 g, so
+            noise around an empty scale can't swing the curve to +/-100 g."""
+            empty = [x for x, y in data if y == 0]
+            loaded = sorted(y for _, y in data if y > 0)
+            if not empty or not loaded:
+                return None
+            nxt = [x for x, y in data if y == loaded[0]]
+            zero_v, next_v = statistics.fmean(empty), statistics.fmean(nxt)
+            if zero_v == next_v:
+                return None
+            return {"cutoff_v": (zero_v + next_v) / 2, "zero_below": next_v > zero_v,
+                    "zero_mean_v": zero_v, "next_g": loaded[0], "next_mean_v": next_v}
 
-        def predict(x):
-            return a * x + b * x * x
+        def make_predict(coef, zero):
+            ca, cb = coef
+
+            def predict(x):
+                if zero and (x <= zero["cutoff_v"] if zero["zero_below"] else x >= zero["cutoff_v"]):
+                    return 0.0
+                return max(0.0, ca * x + cb * x * x)   # a weight can't be negative
+            return predict
+
+        a, b = coefficients
+        zero = zero_cutoff(points)
+        predict = make_predict(coefficients, zero)
 
         fitted = [(y, predict(x)) for x, y in points]
         residuals = [pred - actual for actual, pred in fitted]
@@ -528,24 +568,88 @@ class TrialLog:
 
         cv_errors = []
         for i, (x, y) in enumerate(points):
-            fold = fit(points[:i] + points[i + 1:])
+            rest = points[:i] + points[i + 1:]
+            fold = fit(rest)
             if fold is None:
                 cv_errors = []
                 break
-            fa, fb = fold
-            cv_errors.append(fa * x + fb * x * x - y)
+            cv_errors.append(make_predict(fold, zero_cutoff(rest))(x) - y)
+
+        # Snapped weight: 0 g or one of the class weights, whichever's average
+        # reading is nearest.  The cutoffs are the midpoints between neighbouring
+        # averages (the 0 g cutoff is the same idea).  Checked leave-one-out.
+        snap_refs = [0.0] + class_refs
+
+        def snap_model(data):
+            means = []
+            for g in snap_refs:
+                xs = [x for x, y in data if y == g]
+                if xs:
+                    means.append((statistics.fmean(xs), g))
+            means.sort()
+            return means
+
+        def snap(means, x):
+            return min(means, key=lambda m: abs(m[0] - x))[1]
+
+        snap_means = snap_model(points)
+        snap_tests = {}                    # reference g -> [right, tried]
+        for i, (x, y) in enumerate(points):
+            if y not in snap_refs:
+                continue
+            means = snap_model(points[:i] + points[i + 1:])
+            if len(means) < 2:
+                continue
+            t = snap_tests.setdefault(y, [0, 0])
+            t[0] += snap(means, x) == y
+            t[1] += 1
+        tried = sum(t[1] for t in snap_tests.values())
+        snapping = {
+            "levels": [{"reference_g": g, "mean_mv": v * 1000.0} for v, g in snap_means],
+            "cutoffs": [{"cutoff_mv": (v1 + v2) * 500.0, "below_g": g1, "above_g": g2}
+                        for (v1, g1), (v2, g2) in zip(snap_means, snap_means[1:])],
+            "accuracy": (sum(t[0] for t in snap_tests.values()) / tried) if tried else None,
+            "accuracy_by_g": {f"{g:g}": t[0] / t[1] for g, t in snap_tests.items()},  # "0", "200", ...
+        }
 
         groups = []
         for level in levels:
             predictions = [pred for actual, pred in fitted if actual == level]
+            readings = [x * 1000.0 for x, y in points if y == level]
             errors = [pred - level for pred in predictions]
             groups.append({
                 "reference_g": level,
                 "n": len(predictions),
+                "reading_mean_mv": statistics.fmean(readings),
+                "reading_sd_mv": statistics.pstdev(readings),
                 "predicted_mean_g": statistics.fmean(predictions),
                 "bias_g": statistics.fmean(errors),
                 "error_sd_g": statistics.pstdev(errors),
             })
+
+        # Can the reading tell neighbouring weights apart?  For each pair of
+        # adjacent reference weights: the gap between their mean readings, in
+        # units of the scatter between repeat trials at the same weight.
+        # A usable load cell has every gap positive and many scatters wide.
+        def scatter(level):
+            return [x * 1000.0 - g["reading_mean_mv"] for g in groups if g["reference_g"] == level
+                    for x, y in points if y == level]
+        within = [e for g in groups for e in scatter(g["reference_g"])]
+        noise = math.sqrt(statistics.fmean(e * e for e in within)) if within else 0.0
+        pairs = []
+        for lo_g, hi_g in zip(groups, groups[1:]):
+            pooled = scatter(lo_g["reference_g"]) + scatter(hi_g["reference_g"])
+            sd = math.sqrt(statistics.fmean(e * e for e in pooled)) if pooled else 0.0
+            gap = hi_g["reading_mean_mv"] - lo_g["reading_mean_mv"]
+            pairs.append({"from_g": lo_g["reference_g"], "to_g": hi_g["reference_g"],
+                          "gap_mv": gap, "scatter_mv": sd,
+                          "separation": gap / sd if sd > 0 else None})
+        rated = [p for p in pairs if p["separation"] is not None]
+        sensitivity = {
+            "noise_mv": noise,
+            "pairs": pairs,
+            "worst": min(rated, key=lambda p: p["separation"]) if rated else None,
+        }
 
         return {
             "ok": True,
@@ -555,6 +659,13 @@ class TrialLog:
             "ignored": ignored,
             "classification": classification,
             "coefficients": {"a": a, "b": b},
+            # readings on the 0 g side of cutoff_mv are shown as 0 g (see zero_cutoff)
+            "zero": None if zero is None else {
+                "cutoff_mv": zero["cutoff_v"] * 1000.0, "zero_below": zero["zero_below"],
+                "zero_mean_mv": zero["zero_mean_v"] * 1000.0,
+                "next_g": zero["next_g"], "next_mean_mv": zero["next_mean_v"] * 1000.0,
+            },
+            "snap": snapping,
             "saved_cal": f"SAVED_CAL = ({a:.4f}, {b:.4f})",
             "metrics": {
                 "loss_mse_g2": mse,
@@ -568,9 +679,11 @@ class TrialLog:
                 ),
             },
             "groups": groups,
+            "sensitivity": sensitivity,
             "points": [
-                {"reference_g": actual, "predicted_g": pred, "error_g": pred - actual}
-                for actual, pred in fitted
+                {"trial": trial, "time": when, "reference_g": actual, "reading_mv": x * 1000.0,
+                 "predicted_g": pred, "error_g": pred - actual}
+                for (x, _), (actual, pred), (trial, when) in zip(points, fitted, meta)
             ],
         }
 
@@ -594,7 +707,6 @@ PAGE = r"""<!DOCTYPE html>
   header { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; }
   h1 { font-size: 1.15rem; margin: 0; }
   .muted { color: #8a94a0; font-size: .85rem; }
-  .keys { margin-left: auto; }
   .ok { color: #5ad47a; font-weight: 600; } .bad { color: #ff5c5c; font-weight: 600; }
   .col { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
   .card { background: #20252c; border-radius: 10px; padding: 10px 12px; }
@@ -626,7 +738,20 @@ PAGE = r"""<!DOCTYPE html>
   .tools a { color: #4fa3ff; }
   #trialBtn { background: #2f6f9e; }
   #trialBtn:disabled { background: #555; cursor: wait; }
-  #weightPrediction { font-weight: 700; color: #8fd3ff; font-variant-numeric: tabular-nums; }
+  .tools #clearBtn { background: #5a2a2a; }
+  .tools #clearBtn:hover { background: #8a3030; }
+  /* predicted weight, overlaid on the graph's top-right corner */
+  .pred { position: absolute; top: 8px; right: 10px; padding: 6px 10px; border-radius: 8px; text-align: right;
+          background: rgba(21, 24, 29, .85); border: 1px solid #2f3742; pointer-events: none; line-height: 1.1;
+          max-width: 60%; }
+  .pred-k { font-size: .68rem; font-weight: 700; letter-spacing: .06em; color: #8a94a0; }
+  .pred-g { font-size: 1.7rem; font-weight: 700; color: #8fd3ff; font-variant-numeric: tabular-nums; }
+  .pred-g small { font-size: .9rem; color: #aab4c0; margin-left: 2px; }
+  .pred-i { font-size: .75rem; color: #aab4c0; margin-top: 2px; }
+  .pred.low .pred-i { color: #fbb315; }
+  .pred-x { font-size: .78rem; color: #c8d0d8; margin-top: 3px; padding-top: 3px; border-top: 1px solid #2f3742;
+            font-variant-numeric: tabular-nums; }
+  .pred-x:empty { display: none; }
   .tools button { height: 34px; padding: 0 12px; border-radius: 8px; background: #3a4a5e; font-weight: 600; font-size: .9rem; }
   .tools input { width: 84px; height: 34px; border-radius: 8px; border: 1px solid #3a4a5e; background: #15181d;
                  color: #fff; padding: 0 8px; font: inherit; font-size: .9rem; }
@@ -635,7 +760,6 @@ PAGE = r"""<!DOCTYPE html>
   /* phone / narrow window: one column, everything a bit smaller */
   @media (max-width: 720px) {
     main { grid-template-columns: 1fr; grid-template-rows: auto auto 1fr; gap: 8px; padding: 8px; }
-    .keys { display: none; }
     button.hold { height: clamp(44px, 8vh, 64px); font-size: 1.05rem; }
     #stop { flex: none; height: 48px; min-height: 0; font-size: 1.3rem; }
     .card { padding: 8px 10px; }
@@ -646,6 +770,8 @@ PAGE = r"""<!DOCTYPE html>
     .tools input { width: 0; flex: 1; min-width: 56px; font-size: .8rem; }
     .tools input.note { width: 0; min-width: 70px; }
     #loadLog { height: 3.5em; }
+    .pred { top: 5px; right: 6px; padding: 4px 7px; }
+    .pred-g { font-size: 1.25rem; }
   }
   /* very small phones: drop the extras so the controls and graph still fit */
   @media (max-width: 360px) { .wd { display: none; } }
@@ -663,8 +789,6 @@ PAGE = r"""<!DOCTYPE html>
     <h1>Rail Robot</h1>
     <span class="muted">Link <span id="conn" class="bad">connecting...</span></span>
     <span class="muted wd">watchdog trips <span id="trips">0</span></span>
-    <span class="muted keys">hold to move &middot; &larr;&rarr;/AD drive &middot; &uarr;&darr;/WS lift &middot;
-      Space = STOP &middot; auto-stop after __WATCHDOG_MS__ ms without contact</span>
   </header>
 
   <div class="col">
@@ -698,7 +822,15 @@ PAGE = r"""<!DOCTYPE html>
       <span class="muted">stable <b id="loadStable">--</b></span>
       <span class="muted legend"><i style="background:#5b6573"></i>raw<i style="background:#4fa3ff"></i>filtered</span>
     </div>
-    <div class="plot"><canvas id="loadPlot"></canvas></div>
+    <div class="plot">
+      <canvas id="loadPlot"></canvas>
+      <div id="predBox" class="pred">
+        <div class="pred-k">PREDICTED WEIGHT</div>
+        <div class="pred-g"><span id="predG">--</span><small>g</small></div>
+        <div class="pred-i" id="predInfo">model not ready</div>
+        <div class="pred-x" id="predExact"></div>
+      </div>
+    </div>
     <div class="tools">
       <button data-cmd="t">Tare</button>
       <input id="calGrams" type="number" min="1" step="any" placeholder="grams">
@@ -713,11 +845,8 @@ PAGE = r"""<!DOCTYPE html>
       <button id="trialBtn">Record 3 s</button>
       <span class="muted">n=<b id="trialCount">0</b></span>
       <a href="/trials.csv" class="muted">CSV</a>
-      <a href="/fit" class="muted">Fit report</a>
-    </div>
-    <div class="tools">
-      <span class="muted">Live prediction</span>
-      <span id="weightPrediction">MODEL NOT READY</span>
+      <button id="clearBtn">Clear data</button>
+      <a href="/fit" target="_blank">Model page</a>
     </div>
     <div id="loadLog"></div>
   </div>
@@ -857,28 +986,74 @@ $("trialBtn").addEventListener("click", () => {
     .finally(() => { b.disabled = false; b.textContent = "Record 3 s"; });
 });
 
+$("clearBtn").addEventListener("click", () => {
+  const n = Number($("trialCount").textContent) || 0;
+  if (!confirm(`Delete all ${n} recorded trials and start the model over?\n\n` +
+               "(The Pi keeps the old file as trials_previous.csv until the next clear.)")) return;
+  fetch("/api/trials/clear", { method: "POST", cache: "no-store" })
+    .then(r => r.json()).then(j => { if (!j.ok) logLine("! clear: " + j.error); })
+    .catch(() => logLine("! no connection to Pi"));
+});
+
+function setPrediction(grams, info, low, exact) {
+  $("predG").textContent = grams;
+  $("predInfo").textContent = info;
+  $("predExact").textContent = exact || "";
+  $("predBox").classList.toggle("low", !!low);
+}
+
+// Snapped weight: 0 g or a class weight, whichever's average trial reading is
+// nearest (cutoffs halfway between neighbours, worked out on the Pi).
+function snapGrams(fit, mv) {
+  const lv = fit.snap && fit.snap.levels;
+  if (!lv || !lv.length) return null;
+  return lv.reduce((best, l) => Math.abs(l.mean_mv - mv) < Math.abs(best.mean_mv - mv) ? l : best).reference_g;
+}
+function classLabel(fit, g) {
+  if (g === 0) return "no load";
+  const c = fit.classification.classes.find(c => c.reference_g === g);
+  return c ? c.label : "";
+}
+
+// Same rule as fit_report() on the Pi: on the 0 g side of the cutoff -> 0 g,
+// otherwise the quadratic, never below 0 g.
+function predictGrams(fit, mv) {
+  const z = fit.zero;
+  if (z && (z.zero_below ? mv <= z.cutoff_mv : mv >= z.cutoff_mv)) return 0;
+  const V = mv / 1000;
+  return Math.max(0, fit.coefficients.a * V + fit.coefficients.b * V * V);
+}
+
+const PREDICT_AVG_S = 1.0;   // average this much of the filtered reading before predicting
 function updateWeightPrediction(last) {
-  if (!last) {
-    $("weightPrediction").textContent = "NO LOAD CELL";
-    return;
-  }
+  if (!last) { setPrediction("--", "no load cell reading"); return; }
   if (!weighing.fit) return;
   const fit = weighing.fit;
-  const value = last[2];
-  const grams = load.units === "g"
-    ? value
-    : fit.coefficients.a * (value / 1000) + fit.coefficients.b * Math.pow(value / 1000, 2);
-  const [lightMedium, mediumHeavy] = fit.classification.thresholds_g;
-  const label = grams < lightMedium ? "LIGHT" : (grams < mediumHeavy ? "MEDIUM" : "HEAVY");
-  const unreliable = fit.metrics.loocv_rmse_g === null || fit.metrics.loocv_rmse_g >= 200;
-  $("weightPrediction").textContent = `${label} · ${grams.toFixed(0)} g${unreliable ? " · LOW CONFIDENCE" : ""}`;
+  const recent = load.samples.filter(s => s[0] >= last[0] - PREDICT_AVG_S);
+  const value = recent.reduce((sum, s) => sum + s[2], 0) / recent.length;
+  const exact = load.units === "g" ? Math.max(0, value) : predictGrams(fit, value);
+  const rmse = fit.metrics.loocv_rmse_g;
+  const exactText = `exact ${exact.toFixed(0)} g` + (rmse === null ? "" : ` (±${rmse.toFixed(0)})`);
+  let snapped;
+  if (load.units === "g") {      // KB2040 already calibrated: snap the grams themselves
+    const refs = [0, ...fit.classification.classes.map(c => c.reference_g)];
+    snapped = refs.reduce((b, g) => Math.abs(g - exact) < Math.abs(b - exact) ? g : b);
+  } else {
+    snapped = snapGrams(fit, value);
+  }
+  if (snapped === null) { setPrediction(exact.toFixed(0), "", rmse === null || rmse >= 200); return; }
+  const acc = fit.snap && fit.snap.accuracy;
+  const sure = load.units === "g" || (acc !== null && acc !== undefined && acc >= 0.9);
+  const info = classLabel(fit, snapped) +
+    (load.units === "g" || acc === null || acc === undefined ? "" : ` · right ${Math.round(acc * 100)}% in tests`);
+  setPrediction(String(snapped), info, !sure, exactText);
 }
 
 function refreshWeightModel(trialCount) {
   if (weighing.loading || trialCount === weighing.trialCount) return;
   weighing.loading = true;
   weighing.trialCount = trialCount;
-  $("weightPrediction").textContent = "FITTING MODEL...";
+  setPrediction("--", "fitting model...");
   fetch("/api/fit", { cache: "no-store" })
     .then(r => r.json())
     .then(fit => {
@@ -889,14 +1064,14 @@ function refreshWeightModel(trialCount) {
       const message = `live prediction ready: validation RMSE ${fit.metrics.loocv_rmse_g?.toFixed(1) ?? "--"} g`;
       if (message !== weighing.message) logLine(message);
       weighing.message = message;
-      $("weightPrediction").textContent = "WAITING FOR SAMPLE";
+      setPrediction("--", "waiting for a reading");
     })
     .catch(error => {
       weighing.fit = null;
       const message = "prediction model: " + error.message;
       if (message !== weighing.message) logLine("! " + message);
       weighing.message = message;
-      $("weightPrediction").textContent = "MODEL NOT READY";
+      setPrediction("--", "model not ready: " + error.message, true);
     })
     .finally(() => { weighing.loading = false; });
 }
@@ -962,7 +1137,8 @@ function drawLoad() {
   if (!pts.length) { lo = 0; hi = 1; }
   const minSpan = load.units === "g" ? 20 : 5;            // don't zoom into noise
   if (hi - lo < minSpan) { const c = (hi + lo) / 2; lo = c - minSpan / 2; hi = c + minSpan / 2; }
-  const pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
+  // extra room on top so the newest data runs below the predicted-weight overlay
+  const pad = (hi - lo) * 0.08; lo -= pad; hi += pad + (hi - lo) * 0.35;
   const X = t => L + pw * (1 - (now - t) / LOAD_WINDOW_S);
   const Y = v => T + ph * (hi - v) / (hi - lo);
   // grid + labels
@@ -1013,141 +1189,338 @@ FIT_PAGE_BYTES = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Quadratic Fit Report</title>
+<title>Load Cell Model</title>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; background: #15181d; color: #e8e8e8; font-family: system-ui, sans-serif; }
-  main { max-width: 1100px; margin: auto; padding: 18px; }
-  header { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; margin-bottom: 16px; }
-  h1 { margin: 0; font-size: 1.5rem; } h2 { margin: 0 0 10px; font-size: 1rem; color: #aab4c0; }
+  main { max-width: 1150px; margin: auto; padding: 16px; }
+  header { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; margin-bottom: 14px; }
+  h1 { margin: 0; font-size: 1.4rem; } h2 { margin: 0 0 10px; font-size: .95rem; color: #aab4c0; }
   a { color: #4fa3ff; } .muted { color: #8a94a0; }
-  .status, .card { background: #20252c; border-radius: 10px; padding: 14px; }
-  .status { margin-bottom: 14px; }
-  .grid { display: grid; grid-template-columns: repeat(6, minmax(120px, 1fr)); gap: 10px; margin-bottom: 14px; }
-  .metric { background: #20252c; border-radius: 10px; padding: 12px; }
-  .metric b { display: block; font-size: 1.25rem; font-variant-numeric: tabular-nums; }
-  .metric span { color: #8a94a0; font-size: .78rem; }
-  .split { display: grid; grid-template-columns: 1.35fr 1fr; gap: 14px; }
-  canvas { width: 100%; height: 360px; background: #181c22; border-radius: 8px; }
-  code { display: block; padding: 10px; background: #15181d; border-radius: 7px; color: #8fd3ff;
-         overflow-wrap: anywhere; user-select: text; }
-  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-  th, td { padding: 8px; text-align: right; border-bottom: 1px solid #343b45; }
+  button { font: inherit; border: 0; border-radius: 7px; padding: 7px 12px; background: #3a4a5e; color: #fff; cursor: pointer; }
+  #reload { margin-left: auto; background: #2f6f9e; }
+  .card { background: #20252c; border-radius: 10px; padding: 14px; }
+  .verdict { display: flex; gap: 12px; align-items: flex-start; border-radius: 10px; padding: 12px 14px;
+             margin-bottom: 14px; background: #20252c; border-left: 5px solid #8a94a0; }
+  .verdict .icon { font-weight: 800; font-size: 1.1rem; width: 1.6em; height: 1.6em; border-radius: 50%;
+                   display: grid; place-items: center; flex: none; background: #8a94a0; color: #15181d; }
+  .verdict b { display: block; margin-bottom: 3px; }
+  .verdict.good { border-color: #0aac23; } .verdict.good .icon { background: #0aac23; }
+  .verdict.warn { border-color: #fbb315; } .verdict.warn .icon { background: #fbb315; }
+  .verdict.bad  { border-color: #dc3c3d; } .verdict.bad  .icon { background: #dc3c3d; color: #fff; }
+  .split { display: grid; grid-template-columns: 1fr 300px; gap: 14px; }
+  .bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; }
+  .seg button { background: #2a313a; color: #c8d0d8; padding: 6px 10px; font-size: .85rem; }
+  .seg button.on { background: #4fa3ff; color: #0e1a28; font-weight: 700; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; }
+  .chip { display: inline-flex; align-items: center; gap: 6px; background: #2a313a; color: #e8e8e8;
+          padding: 4px 9px; border-radius: 999px; font-size: .8rem; }
+  .chip i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+  .chip.off { opacity: .4; text-decoration: line-through; }
+  .chip.model i { border-radius: 2px; height: 3px; width: 14px; }
+  .plotwrap { position: relative; }
+  canvas { display: block; width: 100%; height: 380px; background: #181c22; border-radius: 8px; }
+  #tip { position: absolute; pointer-events: none; background: #0f1216; border: 1px solid #3a4350; border-radius: 7px;
+         padding: 6px 9px; font-size: .8rem; line-height: 1.35; white-space: pre; display: none; z-index: 2; }
+  .caption { margin: 8px 0 0; font-size: .82rem; }
+  code { display: block; padding: 9px; background: #15181d; border-radius: 7px; color: #8fd3ff;
+         overflow-wrap: anywhere; user-select: text; font-size: .82rem; margin-bottom: 8px; white-space: pre-wrap; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; font-size: .88rem; }
+  th, td { padding: 7px 8px; text-align: right; border-bottom: 1px solid #343b45; }
   th:first-child, td:first-child { text-align: left; }
-  th { color: #8a94a0; font-size: .78rem; }
-  button { border: 0; border-radius: 7px; padding: 8px 12px; background: #2f6f9e; color: #fff; cursor: pointer; }
-  .bad { color: #ff7777; } .good { color: #5ad47a; }
-  @media (max-width: 850px) {
-    .grid { grid-template-columns: repeat(2, 1fr); }
+  th { color: #8a94a0; font-size: .76rem; font-weight: 600; }
+  td i { width: 9px; height: 9px; border-radius: 50%; display: inline-block; margin-right: 6px; }
+  @media (max-width: 900px) {
     .split { grid-template-columns: 1fr; }
     canvas { height: 300px; }
   }
+  @media (max-width: 520px) { main { padding: 10px; } }
 </style>
 </head>
 <body>
 <main>
   <header>
-    <h1>Quadratic Regression Fit</h1>
-    <a href="/">Robot controls</a>
+    <h1>Load Cell Model</h1>
+    <a href="/">&larr; Robot controls</a>
     <a href="/trials.csv">Download CSV</a>
     <button id="reload">Recalculate</button>
   </header>
-  <div id="status" class="status">Loading trials...</div>
+
+  <div id="verdict" class="verdict"><span class="icon">&hellip;</span><div><b>Loading trials...</b></div></div>
+
   <div id="report" hidden>
-    <div class="grid">
-      <div class="metric"><b id="mse">--</b><span>MSE loss (g²)</span></div>
-      <div class="metric"><b id="rmse">--</b><span>RMSE (g)</span></div>
-      <div class="metric"><b id="mae">--</b><span>MAE (g)</span></div>
-      <div class="metric"><b id="maxerr">--</b><span>Maximum error (g)</span></div>
-      <div class="metric"><b id="r2">--</b><span>R²</span></div>
-      <div class="metric"><b id="cv">--</b><span>Leave-one-out RMSE (g)</span></div>
-    </div>
+
     <div class="split">
       <div class="card">
-        <h2>Predicted weight vs reference weight</h2>
-        <canvas id="plot"></canvas>
-        <p class="muted">X-axis: reference weight (g) · Y-axis: predicted weight (g) · dashed line: perfect fit</p>
+        <div class="bar">
+          <div class="seg" id="views">
+            <button data-view="reading" class="on">Reading vs weight</button>
+            <button data-view="pred">Predicted vs actual</button>
+            <button data-view="trial">Readings by trial</button>
+          </div>
+        </div>
+        <div class="legend" id="legend"></div>
+        <div class="plotwrap"><canvas id="plot"></canvas><div id="tip"></div></div>
+        <p class="caption muted" id="caption"></p>
       </div>
       <div class="card">
         <h2>Model</h2>
-        <p id="summary"></p>
+        <p class="muted" id="summary" style="margin-top:0"></p>
         <code id="formula"></code>
-        <p class="muted">The fit is constrained through zero after tare. Paste this coefficient line into the KB2040 code only after validation on held-out trials.</p>
+        <p class="muted" style="font-size:.82rem">The robot page uses this exactly, on a 1 s average of the reading.
+          The KB2040 line below has only the curve, not the 0 g cutoff: copy it into the KB2040 code only once the
+          verdict above is green.</p>
         <code id="savedCal"></code>
       </div>
     </div>
+
     <div class="card" style="margin-top:14px">
-      <h2>Performance by reference weight</h2>
+      <h2>By reference weight</h2>
+      <div style="overflow-x:auto">
       <table>
-        <thead><tr><th>Reference</th><th>Trials</th><th>Mean prediction</th><th>Bias</th><th>Error SD</th></tr></thead>
+        <thead><tr><th>Reference</th><th>Trials</th><th>Mean reading</th><th>Reading scatter</th>
+          <th>Mean prediction</th><th>Bias</th><th>Prediction scatter</th><th>Snapped right</th></tr></thead>
         <tbody id="groups"></tbody>
       </table>
+      </div>
     </div>
   </div>
 </main>
 <script>
 const $ = id => document.getElementById(id);
-const number = (v, digits=2) => v === null || !Number.isFinite(v) ? "--" : Number(v).toFixed(digits);
+const fmt = (v, d = 1) => v === null || v === undefined || !Number.isFinite(v) ? "--" : Number(v).toFixed(d);
+// ordinal one-hue ramp (validated on this dark surface): light = heavier
+const RAMP = ["#1757ac", "#257de0", "#519ced", "#84b9f3", "#cce3fd"];
+const MODEL_COLOR = "#e76624";
+const VIEWS = {
+  reading: "Each dot is one 3-second trial. With a working load cell the dots rise steeply with weight and each " +
+           "weight's dots form a tight cluster well apart from the next. The orange line is the fitted model.",
+  pred: "Dots on the dashed line are perfect predictions. The dotted lines are the LIGHT / MEDIUM / HEAVY boundaries.",
+  trial: "Readings in the order they were recorded. A steady slide within one weight's block is drift, not weight.",
+};
+const state = { data: null, view: "reading", hidden: new Set(), hits: [] };
 
-function render(data) {
-  if (!data.ok) {
-    $("status").className = "status bad";
-    $("status").textContent = `${data.error} Current usable trials: ${data.n || 0}; reference levels: ${(data.levels || []).join(", ") || "none"}.`;
+// same rule as the Pi: 0 g side of the cutoff -> 0 g, otherwise the quadratic, never below 0 g
+function predictGrams(d, mv) {
+  const z = d.zero;
+  if (z && (z.zero_below ? mv <= z.cutoff_mv : mv >= z.cutoff_mv)) return 0;
+  const V = mv / 1000;
+  return Math.max(0, d.coefficients.a * V + d.coefficients.b * V * V);
+}
+
+function colorFor(level) {
+  const lv = state.data.levels, n = lv.length, r = lv.indexOf(level);
+  return RAMP[n <= 1 ? 4 : Math.round(r * 4 / (n - 1))];
+}
+
+function verdict(d) {
+  const v = $("verdict"), rmse = d.metrics.loocv_rmse_g, s = d.sensitivity;
+  const gap = d.classification.thresholds_g.length ? d.classification.classes[1].reference_g - d.classification.classes[0].reference_g : 400;
+  let cls, icon, title;
+  if (rmse === null) { cls = "bad"; icon = "✕"; title = "The model can't be checked: too few trials."; }
+  else if (rmse < gap / 4) { cls = "good"; icon = "✓"; title = `Usable: predictions are typically within ±${fmt(rmse, 0)} g.`; }
+  else if (rmse < gap / 2) { cls = "warn"; icon = "!"; title = `Marginal: typical error ±${fmt(rmse, 0)} g, so some LIGHT / MEDIUM / HEAVY calls will be wrong.`; }
+  else { cls = "bad"; icon = "✕"; title = `Not usable: typical error ±${fmt(rmse, 0)} g, more than half the ${fmt(gap, 0)} g gap between weight classes.`; }
+  let why = "";
+  const w = s.worst;
+  if (w) {
+    const a = `${fmt(w.from_g, 0)} g`, b = `${fmt(w.to_g, 0)} g`;
+    why = w.gap_mv <= 0
+      ? `The reading goes down (by ${fmt(-w.gap_mv, 2)} mV) from ${a} to ${b}, so it isn't following the weight. `
+      : `The readings for ${a} and ${b} differ by only ${fmt(w.gap_mv, 2)} mV, ${fmt(w.separation, 1)}× the ` +
+        `${fmt(w.scatter_mv, 2)} mV scatter between repeat trials. `;
+  }
+  if (cls !== "good") why += "A working amplifier should change by hundreds of mV per kg: check the load cell " +
+    "mounting and wiring, and record weights in mixed order so drift can't look like weight.";
+  v.className = "verdict " + cls;
+  v.innerHTML = `<span class="icon">${icon}</span><div><b></b><span class="muted"></span></div>`;
+  v.querySelector("b").textContent = title;
+  v.querySelector(".muted").textContent = why;
+}
+
+function render(d) {
+  state.data = d;
+  if (!d.ok) {
+    $("verdict").className = "verdict bad";
+    $("verdict").innerHTML = `<span class="icon">✕</span><div><b></b></div>`;
+    $("verdict").querySelector("b").textContent =
+      `${d.error} Usable trials: ${d.n || 0}; weights: ${(d.levels || []).join(", ") || "none"}.`;
     $("report").hidden = true;
     return;
   }
-  $("status").className = "status good";
-  $("status").textContent = `Fit complete: ${data.n} motor-off mV trials across ${data.levels.length} reference weights` +
-    (data.ignored ? ` (${data.ignored} incompatible or moving trials ignored).` : ".");
+  verdict(d);
   $("report").hidden = false;
-  const m = data.metrics;
-  $("mse").textContent = number(m.loss_mse_g2, 1);
-  $("rmse").textContent = number(m.rmse_g, 1);
-  $("mae").textContent = number(m.mae_g, 1);
-  $("maxerr").textContent = number(m.max_error_g, 1);
-  $("r2").textContent = number(m.r2, 4);
-  $("cv").textContent = number(m.loocv_rmse_g, 1);
-  $("summary").textContent = `${data.n} trials; weights: ${data.levels.map(v => number(v, 0) + " g").join(", ")}.`;
-  $("formula").textContent = `weight_g = ${data.coefficients.a.toFixed(4)} × volts + ${data.coefficients.b.toFixed(4)} × volts²`;
-  $("savedCal").textContent = data.saved_cal;
-  $("groups").innerHTML = data.groups.map(g => `<tr><td>${number(g.reference_g, 0)} g</td><td>${g.n}</td>` +
-    `<td>${number(g.predicted_mean_g, 1)} g</td><td>${number(g.bias_g, 1)} g</td><td>${number(g.error_sd_g, 1)} g</td></tr>`).join("");
-  draw(data.points);
+  $("summary").textContent = `${d.n} motor-off trials at ${d.levels.map(v => fmt(v, 0) + " g").join(", ")}` +
+    (d.ignored ? ` (${d.ignored} ignored: motors running or not in mV).` : ".");
+  const z = d.zero;
+  $("formula").textContent = `weight_g = ${d.coefficients.a.toFixed(2)} × V + ${d.coefficients.b.toFixed(2)} × V²   (V in volts)` +
+    (z ? `\n0 g when the reading is ${z.zero_below ? "≤" : "≥"} ${fmt(z.cutoff_mv, 2)} mV` +
+         ` (halfway between 0 g at ${fmt(z.zero_mean_mv, 2)} mV and ${fmt(z.next_g, 0)} g at ${fmt(z.next_mean_mv, 2)} mV)` : "") +
+    "\nnever below 0 g" +
+    (d.snap && d.snap.cutoffs.length ? "\n\nSnapped weight (big number on the robot page):\n" +
+      d.snap.cutoffs.map(c => `${fmt(c.below_g, 0)} g | ${fmt(c.above_g, 0)} g at ${fmt(c.cutoff_mv, 3)} mV`).join("\n") : "");
+  $("savedCal").textContent = d.saved_cal;
+  $("groups").innerHTML = d.groups.map(g =>
+    `<tr><td><i style="background:${colorFor(g.reference_g)}"></i>${fmt(g.reference_g, 0)} g</td><td>${g.n}</td>` +
+    `<td>${fmt(g.reading_mean_mv, 2)} mV</td><td>±${fmt(g.reading_sd_mv, 2)} mV</td>` +
+    `<td>${fmt(g.predicted_mean_g, 0)} g</td><td>${g.bias_g >= 0 ? "+" : ""}${fmt(g.bias_g, 0)} g</td>` +
+    `<td>±${fmt(g.error_sd_g, 0)} g</td>` +
+    `<td>${(() => { const a = d.snap && d.snap.accuracy_by_g[String(Number(g.reference_g))];
+                    return a === undefined ? "not a snap weight" : Math.round(a * 100) + "%"; })()}</td></tr>`).join("");
+  legend();
+  draw();
 }
 
-function draw(points) {
-  const canvas = $("plot"), dpr = devicePixelRatio || 1;
-  const w = canvas.clientWidth, h = canvas.clientHeight;
-  canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
-  const ctx = canvas.getContext("2d"); ctx.scale(dpr, dpr);
-  const L=58, R=18, T=18, B=45, pw=w-L-R, ph=h-T-B;
-  const values = points.flatMap(p => [p.reference_g, p.predicted_g]);
-  let lo = Math.min(0, ...values), hi = Math.max(...values);
-  const pad = Math.max((hi-lo)*0.08, 1); lo -= pad; hi += pad;
-  const X = v => L + (v-lo)/(hi-lo)*pw, Y = v => T + (hi-v)/(hi-lo)*ph;
-  ctx.font = "11px system-ui"; ctx.lineWidth = 1; ctx.strokeStyle = "#343b45"; ctx.fillStyle = "#8a94a0";
-  for (let i=0; i<=5; i++) {
-    const v=lo+(hi-lo)*i/5;
-    ctx.beginPath(); ctx.moveTo(X(v),T); ctx.lineTo(X(v),T+ph); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(L,Y(v)); ctx.lineTo(L+pw,Y(v)); ctx.stroke();
-    ctx.textAlign="center"; ctx.fillText(v.toFixed(0),X(v),T+ph+18);
-    ctx.textAlign="right"; ctx.fillText(v.toFixed(0),L-7,Y(v)+4);
-  }
-  ctx.setLineDash([6,5]); ctx.strokeStyle="#8a94a0"; ctx.beginPath();
-  ctx.moveTo(X(lo),Y(lo)); ctx.lineTo(X(hi),Y(hi)); ctx.stroke(); ctx.setLineDash([]);
-  ctx.fillStyle="#4fa3ff";
-  for (const p of points) { ctx.beginPath(); ctx.arc(X(p.reference_g),Y(p.predicted_g),4,0,Math.PI*2); ctx.fill(); }
-  ctx.fillStyle="#aab4c0"; ctx.textAlign="center"; ctx.fillText("Reference weight (g)",L+pw/2,h-7);
-  ctx.save(); ctx.translate(14,T+ph/2); ctx.rotate(-Math.PI/2); ctx.fillText("Predicted weight (g)",0,0); ctx.restore();
+function legend() {
+  const d = state.data;
+  const chips = d.groups.map(g => {
+    const off = state.hidden.has(g.reference_g) ? " off" : "";
+    return `<button class="chip${off}" data-level="${g.reference_g}"><i style="background:${colorFor(g.reference_g)}"></i>` +
+           `${fmt(g.reference_g, 0)} g <span class="muted">(${g.n})</span></button>`;
+  });
+  if (state.view === "reading") chips.push(`<span class="chip model"><i style="background:${MODEL_COLOR}"></i>model</span>`);
+  $("legend").innerHTML = chips.join("");
+  $("legend").querySelectorAll("button.chip").forEach(b => b.addEventListener("click", () => {
+    const lv = Number(b.dataset.level);
+    state.hidden.has(lv) ? state.hidden.delete(lv) : state.hidden.add(lv);
+    legend(); draw();
+  }));
+  $("caption").textContent = VIEWS[state.view] + " Click a weight above to hide or show it; hover a dot for details.";
 }
+
+function niceStep(x) {
+  const p = Math.pow(10, Math.floor(Math.log10(x))), n = x / p;
+  return (n < 1.5 ? 1 : n < 3.5 ? 2 : n < 7.5 ? 5 : 10) * p;
+}
+function domain(vals, includeZero) {
+  let lo = Math.min(...vals), hi = Math.max(...vals);
+  if (includeZero) { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
+  if (!(hi > lo)) { lo -= 1; hi += 1; }
+  const pad = (hi - lo) * 0.08;
+  return [lo - pad, hi + pad];
+}
+
+function draw() {
+  const d = state.data; if (!d || !d.ok) return;
+  const cv = $("plot"), dpr = devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+  cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+  const ctx = cv.getContext("2d"); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const L = 62, R = 16, T = 14, B = 44, pw = w - L - R, ph = h - T - B;
+  const pts = d.points.filter(p => !state.hidden.has(p.reference_g));
+  const view = state.view;
+  const xOf = p => view === "trial" ? p.trial : p.reference_g;
+  const yOf = p => view === "pred" ? p.predicted_g : p.reading_mv;
+  const all = pts.length ? pts : d.points;
+  const [x0, x1] = view === "trial" ? domain(all.map(xOf), false) : domain(d.levels, true);
+  let yVals = all.map(yOf);
+  if (view === "pred") yVals = yVals.concat(d.levels);
+  const [y0, y1] = domain(yVals, view === "pred");
+  const X = v => L + (v - x0) / (x1 - x0) * pw, Y = v => T + (y1 - v) / (y1 - y0) * ph;
+
+  // grid + axes (recessive)
+  ctx.font = "11px system-ui, sans-serif"; ctx.lineWidth = 1; ctx.strokeStyle = "#2a3038"; ctx.fillStyle = "#8a94a0";
+  const ys = niceStep((y1 - y0) / 5);
+  ctx.textAlign = "right"; ctx.textBaseline = "middle";
+  for (let v = Math.ceil(y0 / ys) * ys; v <= y1; v += ys) {
+    ctx.beginPath(); ctx.moveTo(L, Y(v)); ctx.lineTo(L + pw, Y(v)); ctx.stroke();
+    ctx.fillText(+v.toFixed(3), L - 7, Y(v));
+  }
+  ctx.textAlign = "center"; ctx.textBaseline = "top";
+  const xt = view === "trial" ? (() => { const s = Math.max(1, niceStep((x1 - x0) / 8)); const a = [];
+    for (let v = Math.ceil(x0 / s) * s; v <= x1; v += s) a.push(v); return a; })() : d.levels;
+  for (const v of xt) ctx.fillText(view === "trial" ? v : v + " g", X(v), T + ph + 6);
+  ctx.fillStyle = "#aab4c0";
+  ctx.fillText(view === "trial" ? "Trial number" : "Reference weight (g)", L + pw / 2, h - 16);
+  ctx.save(); ctx.translate(14, T + ph / 2); ctx.rotate(-Math.PI / 2); ctx.textBaseline = "middle";
+  ctx.fillText(view === "pred" ? "Predicted weight (g)" : "Reading (mV)", 0, 0); ctx.restore();
+
+  ctx.save(); ctx.beginPath(); ctx.rect(L, T, pw, ph); ctx.clip();
+  if (view === "pred") {          // perfect-prediction line + class boundaries
+    ctx.strokeStyle = "#8a94a0"; ctx.setLineDash([6, 5]); ctx.beginPath();
+    ctx.moveTo(X(x0), Y(x0)); ctx.lineTo(X(x1), Y(x1)); ctx.stroke();
+    ctx.setLineDash([2, 4]); ctx.strokeStyle = "#5b6573"; ctx.fillStyle = "#8a94a0";
+    ctx.textAlign = "left"; ctx.textBaseline = "bottom";
+    const names = d.classification.classes.map(c => c.label);
+    d.classification.thresholds_g.forEach((t, i) => {
+      ctx.beginPath(); ctx.moveTo(L, Y(t)); ctx.lineTo(L + pw, Y(t)); ctx.stroke();
+      ctx.fillText(`${names[i]} / ${names[i + 1]}`, L + 6, Y(t) - 2);
+    });
+    ctx.setLineDash([]);
+  }
+  if (view === "reading") {       // fitted model (with the 0 g cutoff), drawn as weight(reading)
+    // snap cutoffs: a reading between two lines snaps to the weight named between them
+    // labels alternate right / left so cutoffs that sit close together stay readable
+    ctx.fillStyle = "#8a94a0"; ctx.textBaseline = "middle";
+    (d.snap ? d.snap.cutoffs : []).forEach((c, i) => {
+      ctx.strokeStyle = "#5b6573"; ctx.setLineDash([2, 4]); ctx.beginPath();
+      ctx.moveTo(L, Y(c.cutoff_mv)); ctx.lineTo(L + pw, Y(c.cutoff_mv)); ctx.stroke(); ctx.setLineDash([]);
+      const right = i % 2 === 0;
+      ctx.textAlign = right ? "right" : "left";
+      ctx.fillText(`${fmt(c.below_g, 0)} g ↓ | ↑ ${fmt(c.above_g, 0)} g  (${fmt(c.cutoff_mv, 3)} mV)`,
+                   right ? L + pw - 6 : L + 6, Y(c.cutoff_mv) - 7);
+    });
+    ctx.strokeStyle = MODEL_COLOR; ctx.lineWidth = 2; ctx.beginPath();
+    for (let i = 0; i <= 300; i++) {
+      const v = y0 + (y1 - y0) * i / 300, g = predictGrams(d, v);
+      i ? ctx.lineTo(X(g), Y(v)) : ctx.moveTo(X(g), Y(v));
+    }
+    ctx.stroke(); ctx.lineWidth = 1;
+  }
+  if (view === "trial") {         // thin line in recording order shows drift
+    const ordered = [...pts].sort((p, q) => p.trial - q.trial);
+    ctx.strokeStyle = "#3a4350"; ctx.beginPath();
+    ordered.forEach((p, i) => i ? ctx.lineTo(X(xOf(p)), Y(yOf(p))) : ctx.moveTo(X(xOf(p)), Y(yOf(p))));
+    ctx.stroke();
+  }
+  // dots: spread same-weight trials sideways a little so they don't hide each other
+  state.hits = [];
+  const seen = {};
+  for (const p of pts) {
+    let x = X(xOf(p));
+    if (view !== "trial") { const k = seen[p.reference_g] = (seen[p.reference_g] || 0) + 1; x += ((k % 7) - 3) * 3; }
+    const y = Y(yOf(p));
+    ctx.beginPath(); ctx.arc(x, y, 4.5, 0, Math.PI * 2);
+    ctx.fillStyle = colorFor(p.reference_g); ctx.fill();
+    ctx.lineWidth = 1.5; ctx.strokeStyle = "#181c22"; ctx.stroke();
+    state.hits.push({ x, y, p });
+  }
+  ctx.restore();
+}
+
+function tip(e) {
+  const r = $("plot").getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+  let best = null, bd = 144;
+  for (const hpt of state.hits) { const dd = (hpt.x - mx) ** 2 + (hpt.y - my) ** 2; if (dd < bd) { bd = dd; best = hpt; } }
+  const t = $("tip");
+  if (!best) { t.style.display = "none"; return; }
+  const p = best.p, err = p.predicted_g - p.reference_g;
+  t.textContent = `Trial ${p.trial} · ${fmt(p.reference_g, 0)} g\nreading ${fmt(p.reading_mv, 2)} mV\n` +
+    `predicted ${fmt(p.predicted_g, 0)} g (${err >= 0 ? "+" : ""}${fmt(err, 0)})\n${p.time || ""}`;
+  t.style.display = "block";
+  const left = Math.min(best.x + 12, r.width - t.offsetWidth - 4);
+  t.style.left = Math.max(4, left) + "px";
+  t.style.top = Math.max(4, best.y - t.offsetHeight - 8) + "px";
+}
+$("plot").addEventListener("mousemove", tip);
+$("plot").addEventListener("mouseleave", () => { $("tip").style.display = "none"; });
+
+function setView(view) {
+  if (!VIEWS[view]) return;
+  state.view = view;
+  $("views").querySelectorAll("button").forEach(x => x.classList.toggle("on", x.dataset.view === view));
+  $("tip").style.display = "none";
+  history.replaceState(null, "", "#" + view);   // /fit#trial opens that view
+  if (state.data && state.data.ok) { legend(); draw(); }
+}
+$("views").querySelectorAll("button").forEach(b => b.addEventListener("click", () => setView(b.dataset.view)));
+setView(location.hash.slice(1) || "reading");
 
 function load() {
-  $("status").className = "status"; $("status").textContent = "Calculating fit...";
-  fetch("/api/fit", {cache:"no-store"}).then(r => r.json()).then(render)
-    .catch(e => { $("status").className="status bad"; $("status").textContent="Could not calculate fit: "+e; });
+  fetch("/api/fit", { cache: "no-store" }).then(r => r.json()).then(render)
+    .catch(e => { $("verdict").className = "verdict bad"; $("verdict").textContent = "Could not reach the Pi: " + e; });
 }
 $("reload").addEventListener("click", load);
-addEventListener("resize", () => load());
+addEventListener("resize", draw);
 load();
 </script>
 </body>
@@ -1231,6 +1604,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             row, err = self.trials.record(ref, secs, q.get("note", [""])[0])
             self._json({"ok": row is not None, "row": row, "error": err}, 200 if row else 409)
+        elif url.path == "/api/trials/clear":
+            n, err = self.trials.clear()
+            self._json({"ok": err is None, "cleared": n, "error": err}, 200 if err is None else 409)
         elif url.path == "/api/load/cmd":
             ok, info = self.loadcell.send(q.get("c", [""])[0])
             self._json({"ok": ok, "error": None if ok else info}, 200 if ok else 400)
