@@ -5,15 +5,15 @@ KiCad-style redraw of load_cell_lm358_amplifier_schematic_final.png.
 
 Nets (same as the original drawing):
     +12V : supply +, load cell E+ (red), LM358 pin 8
-    GND  : supply -, load cell E- (black), LM358 pin 4, pot end, D1 anode, C1, KB2040 GND
+    GND  : supply -, load cell E- (black), LM358 pin 4, pot end, D1 anode, KB2040 GND
     A-   : load cell A- (white) -> Rs 1k -> pin 2 (-)
     A+   : load cell A+ (green) -> Rs 1k -> pin 3 (+)
-    pin 2 <-> pin 1 : Rbig 300k || Cf 22n           (feedback)
-    pin 3 <-> Vref  : Rbig 300k || Cf 22n
+    pin 2 <-> pin 1 : Rbig 300k                     (feedback)
+    pin 3 <-> Vref  : Rbig 300k
     Vref : U1B pin 7 (out), tied to pin 6 (-)        (buffer)
     U1B pin 5 (+) : 10k pot wiper, pot between +3V3 (KB2040 3V3) and GND
-    pin 1 -> 1k -> A0 node: D1 3.3 V Zener (cathode) and C1 100n to GND, KB2040 A0
-    C2 100n from pin 8 to pin 4 (from the original's note)
+    pin 1 -> 1k -> A0 node: D1 3.3 V Zener (cathode) to GND, KB2040 A0
+    (simplified build: no capacitors)
 """
 import os
 
@@ -203,23 +203,14 @@ hres(RS1, RS2, Y_P, "R2", "Rs 1k")
 line([(RS2, Y_P), (135, Y_P)])
 dot(XJ, Y_P)
 
-# feedback Rbig || Cf from pin 2 to pin 1
+# feedback Rbig from pin 2 to pin 1
 XO = 172
-line([(XJ, Y_N), (XJ, 52)])
-line([(XO, 52), (XO, 92)])
+line([(XJ, Y_N), (XJ, 64)])
+line([(XO, 64), (XO, 92)])
 hres(XJ, XO, 64, "R3", "Rbig 300k")
-hcap(XJ, XO, 52, "C3", "Cf 22n")
-dot(XJ, 64)
-dot(XO, 64)
 
-# Rbig || Cf from pin 3 to Vref
-line([(XJ, Y_P), (XJ, 104)])
-line([(114, 104), (126, 104)])
-dot(XJ, 104)
-vres(126, 104, 124, "R4", "Rbig 300k")
-vcap(114, 104, 124, "C4", "Cf 22n", side="L")
-line([(114, 124), (126, 124)])
-dot(XJ, 124)
+# Rbig from pin 3 to Vref
+vres(XJ, Y_P, 124, "R4", "Rbig 300k")
 line([(XJ, 124), (XJ, 140), (140, 140)])
 text(122, 138.6, "Vref", 7.5, "#005000", "left", "bottom", weight="bold")
 
@@ -260,11 +251,8 @@ dot(XO, 92)
 hres(180, 200, 92, "R5", "1k")
 line([(200, 92), (XA, 92)])
 zener(212, 92, 116, "D1", "3.3 V Zener")
-vcap(226, 92, 116, "C1", "100n")
 dot(212, 92)
-dot(226, 92)
 gnd(212, 116)
-gnd(226, 116)
 text(232, 90.6, "Vout", 7.5, "#005000", "left", "bottom", weight="bold")
 
 # U2 KB2040
@@ -280,12 +268,6 @@ line([(264, 108), (264, 114)], BODY, 1.2)
 text(264, 105.5, "GND", 7.5, PNAME, "center")
 gnd(264, 114)
 
-# C2 decoupling at the LM358 supply pins
-vplus(200, 58, "+12V")
-vcap(200, 58, 72, "C2", "100n")
-gnd(200, 72)
-text(203.2, 69.5, "at U1 pin 8 – pin 4", 6.5, TXT, style="italic")
-
 # BT1 12 V supply
 XB = 30
 line([(XB, 166), (XB, 173)], BODY, 1.2)
@@ -296,18 +278,6 @@ text(XB + 4.2, 171.2, "+", 8, BODY, "center", weight="bold")
 labels(XB + 6, 177, "BT1", "12 V supply")
 vplus(XB, 166, "+12V")
 gnd(XB, 182)
-
-# ------------------------------------------------------------------ notes
-notes = [
-    "Notes",
-    "1. Wires: E+ red, E− black, A+ green, A− white. If Vout falls with load, swap green and white.",
-    "2. U1 = LM358, with C2 100 nF from pin 8 to pin 4.  D1 = 3.3 V Zener, band toward A0.  C1 = 100 nF.",
-    "3. All grounds join: supply −, load cell black, LM358 pin 4, KB2040 GND.  Never 12 V to the KB2040.",
-    "4. Gain ≈ Rbig / (Rs + 500 Ω) ≈ 200 for 0–1 kg.  Cf 22n gives about 24 Hz.",
-    "5. Power symbols with the same name are connected (+12V, +3V3 = KB2040 3V3, GND).",
-]
-for i, s in enumerate(notes):
-    text(52, 160 + i * 4.6, s, 7.5 if i else 8.5, TXT, weight="bold" if i == 0 else "normal")
 
 # title block
 tb = (196, 174, 288, 201)

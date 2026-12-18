@@ -136,7 +136,8 @@ def motor(cx, cy, ref, value, sub):
     text(cx + 1, cy + r + 3, "2", 8.5, PNUM)
     text(cx + 10, cy - 4, ref, 12, REFC)
     text(cx + 10, cy + 0.5, value, 12, REFC, weight="bold")
-    text(cx + 10, cy + 5, sub, 10, TXT, style="italic")
+    if sub:
+        text(cx + 10, cy + 5, sub, 10, TXT, style="italic")
     return (cx, cy - r - 6), (cx, cy + r + 6)
 
 
@@ -233,8 +234,8 @@ for n, _ in SIGNALS:
 # Motors
 # ---------------------------------------------------------------------------
 section(276, 16, "MOTORS")
-m1_top, m1_bot = motor(300, 61, "M1", "DRIVE motor", "12 V DC, moves robot along rail")
-m2_top, m2_bot = motor(300, 101, "M2", "LIFT motor", "12 V DC, winch (Stage 2)")
+m1_top, m1_bot = motor(300, 61, "M1", "DRIVE motor", "")
+m2_top, m2_bot = motor(300, 101, "M2", "LIFT motor", "")
 for out, pin in (("OUT1", m1_top), ("OUT2", m1_bot), ("OUT3", m2_top), ("OUT4", m2_bot)):
     line([u2[out], (pin[0], u2[out][1])])
 
@@ -246,7 +247,7 @@ x12 = 200
 sw_top, sw_bot = 146, 160
 switch(x12, sw_top, sw_bot, "SW1", "power switch")
 line([u2["+12V"], (x12, sw_top)])
-bt_top, bt_bot = battery(x12, 166, "BT1", ["BT1", "11.1 V battery", "(Nolop 11 V pack,", "or 12 V adapter)"])
+bt_top, bt_bot = battery(x12, 166, "BT1", ["BT1", "11.1 V battery"])
 line([(x12, sw_bot), bt_top])
 gy = 196
 line([bt_bot, (x12, gy), (u2["GND"][0], gy), u2["GND"]])
@@ -254,19 +255,16 @@ dot(x12, gy)
 gnd(u2["GND"][0], gy)
 dot(u2["GND"][0], gy)
 no_connect(*u2["+5V"])
-text(u2["+5V"][0] + 3, u2["+5V"][1] + 1.5, "+5V out: NOT connected\n(never to the Pi)", 9.5, NC, va="top")
+text(u2["+5V"][0] + 3, u2["+5V"][1] + 1.5, "+5V out: NOT connected", 9.5, NC, va="top")
 
 # Pi GND -> common ground (explicit wire, the #1 cause of "nothing moves")
 gx = 150
 line([pi["GND"], (gx, gnd_y), (gx, gy), (x12, gy)])
-text(gx + 1.5, 128, "COMMON GROUND\n(Pi GND ↔ L298N GND)\nrequired!", 10, "#B00000", weight="bold", va="top")
 
 # ---------------------------------------------------------------------------
 # Header map (physical pins)
 # ---------------------------------------------------------------------------
 section(14, 132, "PI HEADER MAP")
-text(14, 138, "Looking down at the Pi, header along the top edge, USB ports on the right.  Pin 1 = square pad.",
-     9.5, TXT)
 hx0, hy_top, hy_bot, dx = 22, 160, 167, 5.8
 used = {PHYS[n]: n for n in PHYS}
 used[GND_PIN] = "GND"
@@ -312,25 +310,14 @@ text(14, 193, rows2 + f"   GND = pin {GND_PIN}", 9.5, TXT)
 text(14, 198.5, "Code uses BCM GPIO numbers; wires go to the physical pin numbers.", 9.5, TXT, style="italic")
 
 # ---------------------------------------------------------------------------
-# Notes + truth table
+# Notes (ENx / PWM truth table)
 # ---------------------------------------------------------------------------
 section(262, 128, "NOTES")
-notes = [
-    "1. Wire with SW1 OFF and the Pi unplugged.",
-    "2. Remove the ENA / ENB jumpers so the Pi's PWM sets speed.",
-    "   Keep the 5V-EN jumper ON (powers the L298N logic from 12 V).",
-    "3. Pi GND must connect to L298N GND.",
-    "4. Pi 3.3 V outputs are a valid HIGH for the L298N (V_IH ≥ 2.3 V).",
-    "5. The L298N drops ~2 V: motors see ~9-10 V from an 11 V pack.",
-    "6. Drives the wrong way? Swap the M1 wires or set DRIVE_INVERT.",
-]
-for i, s in enumerate(notes):
-    text(262, 135 + i * 4.6, s, 9.8)
-text(262, 170, "ENx = PWM duty    INa  INb   result", 9.5, TXT, weight="bold", z=7)
+text(262, 136, "ENx = PWM duty    INa  INb   result", 9.5, TXT, weight="bold", z=7)
 for i, s in enumerate(["   > 0             1     0    forward (+)",
                        "   > 0             0     1    reverse (−)",
                        "     0             0     0    coast (off)"]):
-    text(262, 174.3 + i * 4.0, s, 9.5, TXT)
+    text(262, 140.3 + i * 4.0, s, 9.5, TXT)
 
 # Title block
 tb = (262, 188, 376, 208)
